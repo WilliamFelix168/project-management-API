@@ -16,7 +16,9 @@ func Setup(app *fiber.App,
 	bc *controllers.BoardController,
 	lc *controllers.ListController,
 	cc *controllers.CardController,
-	dc *controllers.DashboardController) {
+	dc *controllers.DashboardController,
+	ac *controllers.ActivityLogController,
+	activityLogger fiber.Handler) {
 	err := godotenv.Load()
 	if err != nil {
 		log.Fatal("Error loading .env file")
@@ -25,13 +27,22 @@ func Setup(app *fiber.App,
 	app.Post("/v1/auth/login", uc.Login)
 
 	// JWT protected routes
-	api := app.Group("/api/v1", jwtware.New(jwtware.Config{
+	jwtMiddleware := jwtware.New(jwtware.Config{
 		SigningKey: []byte(config.AppConfig.JWTSecret),
 		ContextKey: "user",
 		ErrorHandler: func(c *fiber.Ctx, err error) error {
 			return utils.Unauthorized(c, "Error unauthorized", err.Error())
 		},
-	}))
+	})
+	api := app.Group("/api/v1", jwtMiddleware)
+
+	// Pencatat aktivitas otomatis untuk route board/list/card di bawah.
+	api.Use(activityLogger)
+
+	// Alias Team Activity Feed untuk aplikasi mobile yang sudah terlanjur
+	// memakai path /api/projects/:projectId/activities.
+	legacyProjects := app.Group("/api/projects", jwtMiddleware)
+	legacyProjects.Get("/:projectId/activities", ac.GetBoardActivities)
 
 	//user
 	userGroup := api.Group("/users")
@@ -51,6 +62,7 @@ func Setup(app *fiber.App,
 	boardGroup.Get("/:board_id/lists", lc.GetListOnBoard)   // /api/v1/boards/board_id
 	boardGroup.Get("/:id", bc.GetBoardById)                 // /api/v1/boards/id
 	boardGroup.Get("/:board_id/members", bc.GetBoardMembers)
+	boardGroup.Get("/:board_id/activities", ac.GetBoardActivities) // /api/v1/boards/board_id/activities
 
 	//list
 	listGroup := api.Group("/lists")
