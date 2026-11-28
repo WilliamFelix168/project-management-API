@@ -48,14 +48,27 @@ jobs:
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts \
             "$SERVER_USER@$SERVER_HOST" 'bash -s' <<'DEPLOY'
           set -euo pipefail
+          set +x
           app=/opt/project-management
           cache=/var/cache/project-management-go
           bin=project-management-API
           service=project-management.service
+          backup_dir="$HOME/pm-db-backups"
+          migrate_bin=/usr/local/bin/migrate
           # stdin carries the rest of this script (ssh ... 'bash -s'); child commands must never read it.
           as_app() {
             sudo -n -u www-data env GOTOOLCHAIN=local GOCACHE="$cache/build" \
               GOMODCACHE="$cache/mod" GOFLAGS=-mod=readonly </dev/null "$@"
+          }
+          # Reads one KEY=value from .env without printing it; strips CR and one pair of surrounding quotes.
+          env_get() {
+            sudo -n -u www-data cat "$app/.env" | awk -v k="$1" '
+              { sub(/\r$/, "") }
+              index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
+              END { gsub(/^["\047]|["\047]$/, "", v); print v }'
+          }
+          db_version() {
+            "$migrate_bin" -path "$mig_path" -database "$db_url" version </dev/null 2>&1 | tail -n 1 || true
           }
           cd "$app"
 
@@ -68,7 +81,85 @@ jobs:
           echo "Previous commit: $prev"
           as_app git fetch origin release
           as_app git switch --quiet release
-          as_app git merge --ff-only origin/release
+          base=$(as_app git rev-parse HEAD)
+          target=$(as_app git rev-parse origin/release)
+          if ! as_app git merge-base --is-ancestor "$base" "$target"; then
+            echo "Deploy aborted: origin/release is not a fast-forward of the server checkout." >&2
+            exit 1
+          fi
+
+          # Guard: new or changed up-migrations must not be destructive unless the release tip commit opts in.
+          destructive=""
+          for f in $(as_app git diff --name-only --diff-filter=AM "$base" "$target" -- 'database/migrations/*.up.sql'); do
+            if as_app git show "$target:$f" | grep -Ei 'DROP[[:space:]]|TRUNCATE|DELETE[[:space:]]+FROM' >/dev/null; then
+              destructive="$destructive $f"
+            fi
+          done
+          if [ -n "$destructive" ]; then
+            if as_app git log -1 --format=%B "$target" | grep -F '[allow-destructive]' >/dev/null; then
+              echo "Destructive migration allowed by [allow-destructive]:$destructive"
+            else
+              echo "Deploy aborted: destructive migration in:$destructive" >&2
+              echo "Add [allow-destructive] to the release merge commit message to allow it." >&2
+              exit 1
+            fi
+          fi
+
+          PGHOST=$(env_get DB_HOST); PGPORT=$(env_get DB_PORT); PGUSER=$(env_get DB_USER)
+          PGPASSWORD=$(env_get DB_PASSWORD); PGDATABASE=$(env_get DB_NAME)
+          export PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE
+          for v in PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE; do
+            if [ -z "${!v}" ]; then
+              echo "Deploy aborted: $v is empty after reading .env." >&2
+              exit 1
+            fi
+          done
+          # Credentials stay in PG* environment variables; the URL carries no secret and is never printed.
+          db_url="postgres://$PGHOST:$PGPORT/$PGDATABASE?sslmode=disable"
+
+          mig_dir=$(mktemp -d)
+          trap 'rm -rf -- "$mig_dir"' EXIT
+          as_app git archive "$target" database/migrations | tar -x -C "$mig_dir"
+          mig_path="$mig_dir/database/migrations"
+
+          state=$(db_version)
+          if [[ $state =~ ^([0-9]+)\ \(dirty\)$ ]]; then
+            echo "Deploy aborted: migration state dirty at version ${BASH_REMATCH[1]}." >&2
+            exit 1
+          fi
+          if ! [[ $state =~ ^[0-9]+$ ]]; then
+            echo "Deploy aborted: could not read a clean migration version (details withheld from public log)." >&2
+            exit 1
+          fi
+          echo "Database version before deploy: $state"
+
+          install -d -m 0700 "$backup_dir"
+          backup="$backup_dir/pm-$(date -u +%Y%m%dT%H%M%SZ)-${base:0:12}.dump"
+          if ! pg_dump -Fc -f "$backup.partial" </dev/null 2>"$backup_dir/pg_dump-last.log"; then
+            echo "Deploy aborted: database backup failed (details in $backup_dir/pg_dump-last.log on the server)." >&2
+            exit 1
+          fi
+          mv -- "$backup.partial" "$backup"
+          echo "Database backup: $backup"
+          ls -1t -- "$backup_dir"/pm-*.dump | tail -n +6 | xargs -r rm -f --
+
+          # Only "up" ever runs here; "down" is never automated.
+          if ! "$migrate_bin" -path "$mig_path" -database "$db_url" up </dev/null >"$backup_dir/migrate-last.log" 2>&1; then
+            failed=$(db_version); n=unknown
+            if [[ $failed =~ ^([0-9]+) ]]; then n=${BASH_REMATCH[1]}; fi
+            echo "migration failed at version $n" >&2
+            echo "Backup: $backup" >&2
+            exit 1
+          fi
+          after=$(db_version)
+          if ! [[ $after =~ ^[0-9]+$ ]]; then
+            echo "migration failed at version unknown" >&2
+            echo "Backup: $backup" >&2
+            exit 1
+          fi
+          echo "Database version after migrations: $after"
+
+          as_app git merge --ff-only "$target"
           echo "Deploying commit: $(as_app git rev-parse HEAD)"
 
           # Build to a temp file; the live binary is only replaced after a successful build.
