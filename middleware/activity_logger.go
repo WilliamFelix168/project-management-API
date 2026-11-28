@@ -192,16 +192,24 @@ func classify(c *fiber.Ctx, repo repositories.ActivityLogRepository, preBoard *m
 }
 
 // resolveBoard dipakai sebelum handler untuk request DELETE.
+//
+// PENTING: fungsi ini berjalan SEBELUM c.Next(), saat route final belum
+// ter-match oleh Fiber, jadi c.Route().Path belum bisa diandalkan di sini.
+// Karena itu ID entitas diambil langsung dari segmen URL request
+// (pola: /api/v1/lists/<public_id> dan /api/v1/cards/<public_id>).
 func resolveBoard(c *fiber.Ctx, repo repositories.ActivityLogRepository) *models.Board {
-	route := c.Route().Path
-	switch {
-	case strings.HasPrefix(route, "/api/v1/lists/:id"):
-		board, err := repo.FindBoardByListPublicID(c.Params("id"))
+	parts := strings.Split(strings.Trim(c.Path(), "/"), "/")
+	if len(parts) != 4 || parts[0] != "api" || parts[1] != "v1" {
+		return nil
+	}
+	switch parts[2] {
+	case "lists":
+		board, err := repo.FindBoardByListPublicID(parts[3])
 		if err == nil {
 			return board
 		}
-	case strings.HasPrefix(route, "/api/v1/cards/:id"):
-		board, err := repo.FindBoardByCardPublicID(c.Params("id"))
+	case "cards":
+		board, err := repo.FindBoardByCardPublicID(parts[3])
 		if err == nil {
 			return board
 		}
