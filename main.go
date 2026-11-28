@@ -8,6 +8,7 @@ import (
 	"github.com/justynwen0/project-management-API/config"
 	"github.com/justynwen0/project-management-API/controllers"
 	"github.com/justynwen0/project-management-API/database/seed"
+	"github.com/justynwen0/project-management-API/middleware"
 	"github.com/justynwen0/project-management-API/repositories"
 	"github.com/justynwen0/project-management-API/routes"
 	"github.com/justynwen0/project-management-API/services"
@@ -53,7 +54,13 @@ func main() {
 	dashboardService := services.NewDashboardService(cardRepo)
 	dashboardController := controllers.NewDashboardController(dashboardService)
 
-	routes.Setup(app, userController, boardController, listController, cardController, dashboardController)
+	// activity log (Team Activity Feed)
+	activityRepo := repositories.NewActivityLogRepository()
+	activityService := services.NewActivityLogService(activityRepo)
+	activityController := controllers.NewActivityLogController(activityService)
+	activityLogger := middleware.ActivityLogger(activityService, activityRepo)
+
+	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, activityLogger)
 
 	port := config.AppConfig.AppPort
 	log.Println("Server is running on port :", port)
