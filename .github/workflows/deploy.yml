@@ -1,0 +1,97 @@
+name: CI / Deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main, release]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+
+  deploy:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Configure SSH
+        env:
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ vars.SERVER_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Deploy to server
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts \
+            "$SERVER_USER@$SERVER_HOST" 'bash -s' <<'DEPLOY'
+          set -euo pipefail
+          app=/opt/project-management
+          cache=/var/cache/project-management-go
+          bin=project-management-API
+          service=project-management.service
+          # stdin carries the rest of this script (ssh ... 'bash -s'); child commands must never read it.
+          as_app() {
+            sudo -n -u www-data env GOTOOLCHAIN=local GOCACHE="$cache/build" \
+              GOMODCACHE="$cache/mod" GOFLAGS=-mod=readonly </dev/null "$@"
+          }
+          cd "$app"
+
+          if [ -n "$(as_app git status --porcelain --untracked-files=no)" ]; then
+            echo "Deploy aborted: tracked files in $app have local changes." >&2
+            exit 1
+          fi
+
+          prev=$(as_app git rev-parse HEAD)
+          echo "Previous commit: $prev"
+          as_app git fetch origin release
+          as_app git switch --quiet release
+          as_app git merge --ff-only origin/release
+          echo "Deploying commit: $(as_app git rev-parse HEAD)"
+
+          # Build to a temp file; the live binary is only replaced after a successful build.
+          as_app /usr/local/go/bin/go build -trimpath -o "$app/$bin.new" .
+          as_app cp -p -- "$app/$bin" "$app/$bin.prev"
+          as_app mv -f -- "$app/$bin.new" "$app/$bin"
+
+          sudo -n /usr/bin/systemctl restart "$service"
+
+          # 404 on / means Fiber is serving; 000 means timeout or connection refused.
+          for attempt in $(seq 1 30); do
+            code=$(curl --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3030/ || true)
+            case "$code" in
+              [234]??)
+                if systemctl is-active --quiet "$service"; then
+                  echo "Health check passed (HTTP $code) on attempt $attempt."
+                  exit 0
+                fi
+                ;;
+            esac
+            sleep 1
+          done
+          echo "Health check failed: last HTTP code '$code', service state $(systemctl is-active "$service" || true)." >&2
+          echo "Rollback target: $prev (previous binary kept at $app/$bin.prev)." >&2
+          exit 1
+          DEPLOY
