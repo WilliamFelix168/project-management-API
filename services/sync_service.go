@@ -540,6 +540,9 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 		}
 		record["card_internal_id"] = card.InternalID
 		record["user_internal_id"] = user.InternalID
+		if strings.TrimSpace(stringVal(op.Payload["message"])) == "" {
+			return syncErrorResult(op, "VALIDATION_FAILED", "Comment message must not be empty.")
+		}
 	}
 
 	if err := tx.Table(table).Create(&record).Error; err != nil {
@@ -596,6 +599,16 @@ func (s *syncService) handleUpdate(tx *gorm.DB, user *syncUser, op models.SyncOp
 		return syncErrorResult(op, "READ_FAILED", err.Error())
 	}
 	serverRow = normalizeSyncRow(serverRow)
+
+	// Checked before the deleted_at branch so another user's server_record is never returned.
+	if op.EntityType == models.EntityComment {
+		if toInt64Val(serverRow["user_internal_id"]) != user.InternalID {
+			return syncErrorResult(op, "FORBIDDEN", "You can only modify your own comments.")
+		}
+		if msg, ok := op.Payload["message"]; ok && strings.TrimSpace(stringVal(msg)) == "" {
+			return syncErrorResult(op, "VALIDATION_FAILED", "Comment message must not be empty.")
+		}
+	}
 
 	if serverRow["deleted_at"] != nil {
 		return models.SyncOperationResult{
@@ -753,6 +766,10 @@ func (s *syncService) handleDelete(tx *gorm.DB, user *syncUser, op models.SyncOp
 		return syncErrorResult(op, "READ_FAILED", err.Error())
 	}
 	serverRow = normalizeSyncRow(serverRow)
+
+	if op.EntityType == models.EntityComment && toInt64Val(serverRow["user_internal_id"]) != user.InternalID {
+		return syncErrorResult(op, "FORBIDDEN", "You can only modify your own comments.")
+	}
 
 	currentVersion := toInt64Val(serverRow["version"])
 	if serverRow["deleted_at"] == nil && op.BaseVersion > 0 && currentVersion > op.BaseVersion {
