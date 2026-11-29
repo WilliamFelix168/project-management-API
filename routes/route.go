@@ -18,6 +18,7 @@ func Setup(app *fiber.App,
 	cc *controllers.CardController,
 	dc *controllers.DashboardController,
 	ac *controllers.ActivityLogController,
+	sc *controllers.SyncController,
 	activityLogger fiber.Handler) {
 	err := godotenv.Load()
 	if err != nil {
@@ -79,6 +80,15 @@ func Setup(app *fiber.App,
 	cardGroup.Get("/:id", cc.GetCardDetail)
 	cardGroup.Post("/:id/assignees", cc.AddCardAssignees)
 	cardGroup.Delete("/:id/assignees", cc.RemoveCardAssignees)
+
+	// Offline Mode & Automatic Synchronization (fitur tambahan).
+	// Health check bersifat publik agar aplikasi bisa membedakan
+	// "ada jaringan" dari "backend bisa dijangkau".
+	app.Get("/api/health", sc.HealthCheck)
+	syncGroup := api.Group("/sync")
+	syncGroup.Post("/push", sc.Push)     // /api/v1/sync/push
+	syncGroup.Get("/pull", sc.Pull)      // /api/v1/sync/pull
+	syncGroup.Get("/status", sc.Status)  // /api/v1/sync/status
 
 	//dashboard
 	dashboardGroup := api.Group("/dashboard")
