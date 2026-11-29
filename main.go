@@ -64,7 +64,12 @@ func main() {
 	syncService := services.NewSyncService()
 	syncController := controllers.NewSyncController(syncService)
 
-	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, syncController, activityLogger)
+	// comment
+	commentRepo := repositories.NewCommentRepository()
+	commentService := services.NewCommentService(commentRepo, cardRepo, userRepo)
+	commentController := controllers.NewCommentController(commentService)
+
+	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, syncController, commentController, activityLogger)
 
 	port := config.AppConfig.AppPort
 	log.Println("Server is running on port :", port)

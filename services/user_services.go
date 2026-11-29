@@ -2,11 +2,17 @@ package services
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/justynwen0/project-management-API/models"
 	"github.com/justynwen0/project-management-API/repositories"
 	"github.com/justynwen0/project-management-API/utils"
+)
+
+const (
+	DefaultAvatarColor   int64 = 4281621447
+	MaxAvatarBase64Chars int   = 400000
 )
 
 type UserService interface {
@@ -16,6 +22,7 @@ type UserService interface {
 	GetByPublicID(id string) (*models.User, error)
 	GetAllPagination(filter, sort string, limit, offset int) ([]models.User, int64, error)
 	Update(user *models.User) error
+	UpdateProfile(publicID string, req *models.UpdateProfileRequest) error
 	Delete(id uint) error
 }
 
@@ -67,6 +74,56 @@ func (s *userService) GetAllPagination(filter, sort string, limit, offset int) (
 func (s *userService) Update(user *models.User) error {
 	return s.repo.Update(user)
 }
+
+func (s *userService) UpdateProfile(publicID string, req *models.UpdateProfileRequest) error {
+	if req == nil {
+		return errors.New("request body is required")
+	}
+
+	fields := make(map[string]interface{})
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			return errors.New("nama lengkap wajib diisi")
+		}
+		fields["name"] = trimmed
+	}
+	if req.JobRole != nil {
+		fields["job_role"] = strings.TrimSpace(*req.JobRole)
+	}
+	if req.Phone != nil {
+		fields["phone"] = strings.TrimSpace(*req.Phone)
+	}
+	if req.Bio != nil {
+		fields["bio"] = strings.TrimSpace(*req.Bio)
+	}
+	if req.AvatarColor != nil && *req.AvatarColor != 0 {
+		fields["avatar_color"] = *req.AvatarColor
+	}
+	if req.AvatarPreset != nil {
+		preset := strings.TrimSpace(*req.AvatarPreset)
+		if preset == "" {
+			preset = "initials"
+		}
+		fields["avatar_preset"] = preset
+	}
+	if req.AvatarBase64 != nil {
+		encoded := strings.TrimSpace(*req.AvatarBase64)
+		if len(encoded) > MaxAvatarBase64Chars {
+			return errors.New("ukuran foto profil melebihi batas")
+		}
+		fields["avatar_base64"] = encoded
+		if req.HasCustomAvatar == nil {
+			fields["has_custom_avatar"] = encoded != ""
+		}
+	}
+	if req.HasCustomAvatar != nil {
+		fields["has_custom_avatar"] = *req.HasCustomAvatar
+	}
+
+	return s.repo.UpdateProfileFields(publicID, fields)
+}
+
 func (s *userService) Delete(id uint) error {
 	return s.repo.Delete(id)
 }

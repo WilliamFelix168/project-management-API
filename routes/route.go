@@ -17,8 +17,9 @@ func Setup(app *fiber.App,
 	lc *controllers.ListController,
 	cc *controllers.CardController,
 	dc *controllers.DashboardController,
-	ac *controllers.ActivityLogController,
+		ac *controllers.ActivityLogController,
 	sc *controllers.SyncController,
+	cmc *controllers.CommentController,
 	activityLogger fiber.Handler) {
 	err := godotenv.Load()
 	if err != nil {
@@ -47,6 +48,8 @@ func Setup(app *fiber.App,
 
 	//user
 	userGroup := api.Group("/users")
+	userGroup.Get("/me", uc.GetCurrentUser)       // /api/v1/users/me
+	userGroup.Put("/me", uc.UpdateCurrentUser)    // /api/v1/users/me
 	userGroup.Get("/:page", uc.GetUserPagination) // /api/v1/users/page?filter=&sort=-id&page=1&limit=20
 	userGroup.Get("/:id", uc.GetUser)             //  /api/v1/users/id
 	userGroup.Put("/:id", uc.UpdateUser)          // /api/v1/users/id
@@ -80,6 +83,13 @@ func Setup(app *fiber.App,
 	cardGroup.Get("/:id", cc.GetCardDetail)
 	cardGroup.Post("/:id/assignees", cc.AddCardAssignees)
 	cardGroup.Delete("/:id/assignees", cc.RemoveCardAssignees)
+	cardGroup.Get("/:id/comments", cmc.GetCardComments)
+	cardGroup.Post("/:id/comments", cmc.CreateCardComment)
+
+	//comment
+	commentGroup := api.Group("/comments")
+	commentGroup.Put("/:comment_id", cmc.UpdateComment)
+	commentGroup.Delete("/:comment_id", cmc.DeleteComment)
 
 	// Offline Mode & Automatic Synchronization (fitur tambahan).
 	// Health check bersifat publik agar aplikasi bisa membedakan
