@@ -94,7 +94,7 @@ func (c *UserController) GetUserPagination(ctx *fiber.Ctx) error {
 		return utils.BadRequest(ctx, "Gagal Mengambil Data", err.Error())
 	}
 
-	var userResp []models.UserResponse
+	var userResp []models.UserListResponse
 	_ = copier.Copy(&userResp, &users)
 
 	meta := utils.PaginationMeta{
