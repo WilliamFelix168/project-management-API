@@ -460,6 +460,7 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 	record["created_at"] = now
 	record["updated_at"] = now
 
+	var parentInternalID int64
 	switch op.EntityType {
 	case models.EntityBoard:
 		record["owner_internal_id"] = user.InternalID
@@ -476,6 +477,7 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 			return syncErrorResult(op, "PARENT_NOT_FOUND", "Board induk tidak ditemukan.")
 		}
 		record["board_internal_id"] = board.InternalID
+		parentInternalID = board.InternalID
 		record["board_public_id"] = *op.ParentPublicID
 	case models.EntityCard:
 		if op.ParentPublicID == nil || *op.ParentPublicID == "" {
@@ -489,6 +491,7 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 			return syncErrorResult(op, "PARENT_NOT_FOUND", "List induk tidak ditemukan.")
 		}
 		record["list_internal_id"] = list.InternalID
+		parentInternalID = list.InternalID
 	case models.EntityComment:
 		if op.ParentPublicID == nil || *op.ParentPublicID == "" {
 			return syncErrorResult(op, "MISSING_PARENT", "Comment harus memiliki card induk.")
@@ -506,6 +509,20 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 
 	if err := tx.Table(table).Create(&record).Error; err != nil {
 		return syncErrorResult(op, "CREATE_FAILED", err.Error())
+	}
+
+	// Append to the ordering row so the new list/card shows up in REST listings.
+	var posErr error
+	switch op.EntityType {
+	case models.EntityList:
+		posErr = tx.Exec("INSERT INTO list_positions (board_internal_id, list_order) VALUES (?, ARRAY[?::uuid]) ON CONFLICT (board_internal_id) DO UPDATE SET list_order = array_append(list_positions.list_order, ?::uuid)",
+			parentInternalID, newPublicID, newPublicID).Error
+	case models.EntityCard:
+		posErr = tx.Exec("INSERT INTO card_positions (list_internal_id, card_order) VALUES (?, ARRAY[?::uuid]) ON CONFLICT (list_internal_id) DO UPDATE SET card_order = array_append(card_positions.card_order, ?::uuid)",
+			parentInternalID, newPublicID, newPublicID).Error
+	}
+	if posErr != nil {
+		return syncErrorResult(op, "CREATE_FAILED", posErr.Error())
 	}
 
 	return models.SyncOperationResult{
