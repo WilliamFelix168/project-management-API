@@ -14,6 +14,7 @@ type UserRepository interface {
 	FindByPublicID(publicID string) (*models.User, error)
 	FindAllPagination(filter, sort string, limit, ofset int) ([]models.User, int64, error)
 	Update(user *models.User) error
+	UpdateProfileFields(publicID string, fields map[string]interface{}) error
 	Delete(id uint) error
 }
 
@@ -89,6 +90,22 @@ func (r *userRepository) Update(user *models.User) error {
 		Where("public_id = ?", user.PublicID).Updates(map[string]interface{}{
 		"name": user.Name,
 	}).Error
+}
+
+func (r *userRepository) UpdateProfileFields(publicID string, fields map[string]interface{}) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	res := config.DB.Model(&models.User{}).
+		Where("public_id = ?", publicID).
+		Updates(fields)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return config.DB.Where("public_id = ?", publicID).First(&models.User{}).Error
+	}
+	return nil
 }
 
 func (r *userRepository) Delete(id uint) error {

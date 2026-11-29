@@ -1,10 +1,12 @@
 package controllers
 
 import (
+	"errors"
 	"math"
 	"strconv"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/jinzhu/copier"
 	"github.com/justynwen0/project-management-API/models"
@@ -92,7 +94,7 @@ func (c *UserController) GetUserPagination(ctx *fiber.Ctx) error {
 		return utils.BadRequest(ctx, "Gagal Mengambil Data", err.Error())
 	}
 
-	var userResp []models.UserResponse
+	var userResp []models.UserListResponse
 	_ = copier.Copy(&userResp, &users)
 
 	meta := utils.PaginationMeta{
@@ -146,4 +148,63 @@ func (c *UserController) DeleteUser(ctx *fiber.Ctx) error {
 		return utils.InternalServerError(ctx, "Gagal Menghapus Data", err.Error())
 	}
 	return utils.Success(ctx, "Berhasil menghapus data", id)
+}
+
+func toUserResponse(user *models.User) models.UserResponse {
+	var resp models.UserResponse
+	_ = copier.Copy(&resp, user)
+	if resp.AvatarColor == 0 {
+		resp.AvatarColor = services.DefaultAvatarColor
+	}
+	if resp.AvatarPreset == "" {
+		resp.AvatarPreset = "initials"
+	}
+	return resp
+}
+
+func jwtUserPublicID(ctx *fiber.Ctx) (string, error) {
+	token, ok := ctx.Locals("user").(*jwt.Token)
+	if !ok || token == nil {
+		return "", errors.New("token tidak ditemukan")
+	}
+	claims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return "", errors.New("klaim token tidak valid")
+	}
+	pubIDStr, _ := claims["pub_id"].(string)
+	if _, err := uuid.Parse(pubIDStr); err != nil {
+		return "", errors.New("ID pengguna di token tidak valid")
+	}
+	return pubIDStr, nil
+}
+
+func (c *UserController) GetCurrentUser(ctx *fiber.Ctx) error {
+	pubID, err := jwtUserPublicID(ctx)
+	if err != nil {
+		return utils.Unauthorized(ctx, "Unauthorized", err.Error())
+	}
+	user, err := c.service.GetByPublicID(pubID)
+	if err != nil {
+		return utils.NotFound(ctx, "Data Not Found", err.Error())
+	}
+	return utils.Success(ctx, "Data berhasil ditemukan", toUserResponse(user))
+}
+
+func (c *UserController) UpdateCurrentUser(ctx *fiber.Ctx) error {
+	pubID, err := jwtUserPublicID(ctx)
+	if err != nil {
+		return utils.Unauthorized(ctx, "Unauthorized", err.Error())
+	}
+	var req models.UpdateProfileRequest
+	if err := ctx.BodyParser(&req); err != nil {
+		return utils.BadRequest(ctx, "Gagal Parsing Data", err.Error())
+	}
+	if err := c.service.UpdateProfile(pubID, &req); err != nil {
+		return utils.BadRequest(ctx, "Gagal Update Data", err.Error())
+	}
+	userUpdated, err := c.service.GetByPublicID(pubID)
+	if err != nil {
+		return utils.InternalServerError(ctx, "Gagal Ambil Data", err.Error())
+	}
+	return utils.Success(ctx, "Berhasil Update data", toUserResponse(userUpdated))
 }

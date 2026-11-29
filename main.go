@@ -8,6 +8,7 @@ import (
 	"github.com/justynwen0/project-management-API/config"
 	"github.com/justynwen0/project-management-API/controllers"
 	"github.com/justynwen0/project-management-API/database/seed"
+	"github.com/justynwen0/project-management-API/middleware"
 	"github.com/justynwen0/project-management-API/repositories"
 	"github.com/justynwen0/project-management-API/routes"
 	"github.com/justynwen0/project-management-API/services"
@@ -21,7 +22,7 @@ func main() {
 	app := fiber.New()
 
 	app.Use(cors.New(cors.Config{
-		AllowOrigins:     "http://localhost:5173",
+		AllowOrigins:     "http://localhost:5173, http://10.0.2.2:3030",
 		AllowMethods:     "GET,POST,PUT,DELETE,OPTIONS",
 		AllowHeaders:     "Origin, Content-Type, Accept, Authorization",
 		AllowCredentials: true,
@@ -53,7 +54,22 @@ func main() {
 	dashboardService := services.NewDashboardService(cardRepo)
 	dashboardController := controllers.NewDashboardController(dashboardService)
 
-	routes.Setup(app, userController, boardController, listController, cardController, dashboardController)
+	// activity log (Team Activity Feed)
+	activityRepo := repositories.NewActivityLogRepository()
+	activityService := services.NewActivityLogService(activityRepo)
+	activityController := controllers.NewActivityLogController(activityService)
+	activityLogger := middleware.ActivityLogger(activityService, activityRepo)
+
+	// offline sync (Team Offline Mode & Automatic Synchronization)
+	syncService := services.NewSyncService()
+	syncController := controllers.NewSyncController(syncService)
+
+	// comment
+	commentRepo := repositories.NewCommentRepository()
+	commentService := services.NewCommentService(commentRepo, cardRepo, userRepo)
+	commentController := controllers.NewCommentController(commentService)
+
+	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, syncController, commentController, activityLogger)
 
 	port := config.AppConfig.AppPort
 	log.Println("Server is running on port :", port)
