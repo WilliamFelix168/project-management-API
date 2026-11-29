@@ -60,7 +60,11 @@ func main() {
 	activityController := controllers.NewActivityLogController(activityService)
 	activityLogger := middleware.ActivityLogger(activityService, activityRepo)
 
-	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, activityLogger)
+	// offline sync (Team Offline Mode & Automatic Synchronization)
+	syncService := services.NewSyncService()
+	syncController := controllers.NewSyncController(syncService)
+
+	routes.Setup(app, userController, boardController, listController, cardController, dashboardController, activityController, syncController, activityLogger)
 
 	port := config.AppConfig.AppPort
 	log.Println("Server is running on port :", port)
