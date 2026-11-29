@@ -182,6 +182,13 @@ func (s *syncService) PushOperations(ctx context.Context, userPublicID string, r
 }
 
 func (s *syncService) processSingleOperation(ctx context.Context, user *syncUser, op models.SyncOperationDTO) models.SyncOperationResult {
+	if strings.TrimSpace(op.IdempotencyKey) == "" {
+		return syncErrorResult(op, "MISSING_IDEMPOTENCY_KEY", "idempotency_key is required.")
+	}
+	if op.OperationType == models.OpCreate && strings.TrimSpace(op.EntityLocalID) == "" {
+		return syncErrorResult(op, "MISSING_LOCAL_ID", "entity_local_id is required for CREATE.")
+	}
+
 	var result models.SyncOperationResult
 
 	err := config.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
