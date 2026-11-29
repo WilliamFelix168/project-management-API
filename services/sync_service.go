@@ -290,42 +290,31 @@ func (s *syncService) canAccessBoard(tx *gorm.DB, user *syncUser, boardPublicID 
 
 // resolveBoardPublicID derives the authorizing board from stored rows only; the
 // client-supplied op.BoardPublicID is never trusted. entityMissing is true only
-// for UPDATE/DELETE whose target row does not exist.
+// for UPDATE/DELETE whose target row is confirmed absent; any other lookup
+// failure leaves the board unresolved so the caller rejects the operation.
 func (s *syncService) resolveBoardPublicID(tx *gorm.DB, op models.SyncOperationDTO) (boardPublicID string, entityMissing bool) {
-	boardFromList := func(listPublicID string) string {
+	boardOf := func(q *gorm.DB) (string, error) {
 		var row struct {
 			BoardPublicID string `gorm:"column:board_public_id"`
 		}
-		if err := tx.Table("lists").Select("board_public_id").
-			Where("public_id = ?", listPublicID).Take(&row).Error; err == nil {
-			return row.BoardPublicID
-		}
-		return ""
+		err := q.Take(&row).Error
+		return row.BoardPublicID, err
 	}
-	boardFromCard := func(cardPublicID string) string {
-		var row struct {
-			BoardPublicID string `gorm:"column:board_public_id"`
-		}
-		if err := tx.Table("cards").
+	fromList := func(id string) (string, error) {
+		return boardOf(tx.Table("lists").Select("board_public_id").Where("public_id = ?", id))
+	}
+	fromCard := func(id string) (string, error) {
+		return boardOf(tx.Table("cards").
 			Joins("JOIN lists ON lists.internal_id = cards.list_internal_id").
 			Select("lists.board_public_id AS board_public_id").
-			Where("cards.public_id = ?", cardPublicID).Take(&row).Error; err == nil {
-			return row.BoardPublicID
-		}
-		return ""
+			Where("cards.public_id = ?", id))
 	}
-	boardFromComment := func(commentPublicID string) string {
-		var row struct {
-			BoardPublicID string `gorm:"column:board_public_id"`
-		}
-		if err := tx.Table("comments").
+	fromComment := func(id string) (string, error) {
+		return boardOf(tx.Table("comments").
 			Joins("JOIN cards ON cards.internal_id = comments.card_internal_id").
 			Joins("JOIN lists ON lists.internal_id = cards.list_internal_id").
 			Select("lists.board_public_id AS board_public_id").
-			Where("comments.public_id = ?", commentPublicID).Take(&row).Error; err == nil {
-			return row.BoardPublicID
-		}
-		return ""
+			Where("comments.public_id = ?", id))
 	}
 
 	entityID, parentID := "", ""
@@ -337,55 +326,58 @@ func (s *syncService) resolveBoardPublicID(tx *gorm.DB, op models.SyncOperationD
 	}
 	create := op.OperationType == models.OpCreate
 
-	// existing maps the board found for an UPDATE/DELETE target to the return values.
-	existing := func(board string) (string, bool) {
+	// existing resolves the board of an UPDATE/DELETE target by its own id.
+	existing := func(lookup func(string) (string, error)) (string, bool) {
 		if entityID == "" {
 			return "", false
 		}
-		return board, board == ""
+		board, err := lookup(entityID)
+		switch {
+		case err == nil:
+			return board, false
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			return "", true
+		default:
+			return "", false
+		}
 	}
 
 	switch op.EntityType {
 	case models.EntityBoard:
-		if entityID == "" {
-			return "", false
-		}
-		var n int64
-		if err := tx.Table("boards").Where("public_id = ?", entityID).Count(&n).Error; err != nil {
-			return "", false
-		}
-		if n == 0 {
-			return "", true
-		}
-		return entityID, false
+		return existing(func(id string) (string, error) {
+			return boardOf(tx.Table("boards").Select("public_id AS board_public_id").Where("public_id = ?", id))
+		})
 	case models.EntityList:
 		if create {
 			if parentID == "" {
 				return "", false
 			}
-			var n int64
-			if err := tx.Table("boards").Where("public_id = ? AND deleted_at IS NULL", parentID).Count(&n).Error; err != nil || n == 0 {
+			board, err := boardOf(tx.Table("boards").Select("public_id AS board_public_id").
+				Where("public_id = ? AND deleted_at IS NULL", parentID))
+			if err != nil {
 				return "", false
 			}
-			return parentID, false
+			return board, false
 		}
-		return existing(boardFromList(entityID))
+		return existing(fromList)
 	case models.EntityCard:
 		if create {
 			if parentID == "" {
 				return "", false
 			}
-			return boardFromList(parentID), false
+			board, _ := fromList(parentID)
+			return board, false
 		}
-		return existing(boardFromCard(entityID))
+		return existing(fromCard)
 	case models.EntityComment:
 		if create {
 			if parentID == "" {
 				return "", false
 			}
-			return boardFromCard(parentID), false
+			board, _ := fromCard(parentID)
+			return board, false
 		}
-		return existing(boardFromComment(entityID))
+		return existing(fromComment)
 	}
 	return "", false
 }
