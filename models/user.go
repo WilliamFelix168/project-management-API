@@ -43,6 +43,40 @@ type UserResponse struct {
 	DeletedAt       gorm.DeletedAt `json:"-"`
 }
 
+// BoardMemberResponse is the member shape for board member lists: no password hash, no phone.
+type BoardMemberResponse struct {
+	InternalID      int64     `json:"internal_id"`
+	PublicID        uuid.UUID `json:"public_id"`
+	Name            string    `json:"name"`
+	Email           string    `json:"email"`
+	Role            string    `json:"role"`
+	JobRole         string    `json:"job_role"`
+	Bio             string    `json:"bio"`
+	AvatarColor     int64     `json:"avatar_color"`
+	AvatarPreset    string    `json:"avatar_preset"`
+	AvatarBase64    string    `json:"avatar_base64"`
+	HasCustomAvatar bool      `json:"has_custom_avatar"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// UserListResponse is the item shape for the user list: UserResponse without phone.
+type UserListResponse struct {
+	PublicID        uuid.UUID      `json:"public_id"`
+	Name            string         `json:"name"`
+	Email           string         `json:"email"`
+	Role            string         `json:"role"`
+	JobRole         string         `json:"job_role"`
+	Bio             string         `json:"bio"`
+	AvatarColor     int64          `json:"avatar_color"`
+	AvatarPreset    string         `json:"avatar_preset"`
+	AvatarBase64    string         `json:"avatar_base64,omitempty"`
+	HasCustomAvatar bool           `json:"has_custom_avatar"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	DeletedAt       gorm.DeletedAt `json:"-"`
+}
+
 type UpdateProfileRequest struct {
 	Name            *string `json:"name"`
 	JobRole         *string `json:"job_role"`

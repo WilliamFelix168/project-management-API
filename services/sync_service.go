@@ -182,6 +182,13 @@ func (s *syncService) PushOperations(ctx context.Context, userPublicID string, r
 }
 
 func (s *syncService) processSingleOperation(ctx context.Context, user *syncUser, op models.SyncOperationDTO) models.SyncOperationResult {
+	if strings.TrimSpace(op.IdempotencyKey) == "" {
+		return syncErrorResult(op, "MISSING_IDEMPOTENCY_KEY", "idempotency_key is required.")
+	}
+	if op.OperationType == models.OpCreate && strings.TrimSpace(op.EntityLocalID) == "" {
+		return syncErrorResult(op, "MISSING_LOCAL_ID", "entity_local_id is required for CREATE.")
+	}
+
 	var result models.SyncOperationResult
 
 	err := config.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -202,20 +209,27 @@ func (s *syncService) processSingleOperation(ctx context.Context, user *syncUser
 		// B. Authorization: user harus owner/member board terkait
 		//    (kecuali CREATE board — pembuat otomatis menjadi owner).
 		if !(op.EntityType == models.EntityBoard && op.OperationType == models.OpCreate) {
-			boardPublicID := s.resolveBoardPublicID(tx, op)
-			if boardPublicID == "" {
-				result = syncErrorResult(op, "UNRESOLVED_BOARD", "Tidak dapat menentukan board untuk operasi ini.")
-				return nil
+			boardPublicID, entityMissing := s.resolveBoardPublicID(tx, op)
+			if entityMissing {
+				// UPDATE/DELETE of a row that does not exist: nothing to authorize and
+				// nothing to leak. The handler returns its not-found result; drop the
+				// client-supplied board id so the activity log cannot use it.
+				op.BoardPublicID = ""
+			} else {
+				if boardPublicID == "" {
+					result = syncErrorResult(op, "UNRESOLVED_BOARD", "Tidak dapat menentukan board untuk operasi ini.")
+					return nil
+				}
+				allowed, authErr := s.canAccessBoard(tx, user, boardPublicID)
+				if authErr != nil {
+					return authErr
+				}
+				if !allowed {
+					result = syncErrorResult(op, "FORBIDDEN", "You do not have permission to modify this board.")
+					return nil
+				}
+				op.BoardPublicID = boardPublicID
 			}
-			allowed, authErr := s.canAccessBoard(tx, user, boardPublicID)
-			if authErr != nil {
-				return authErr
-			}
-			if !allowed {
-				result = syncErrorResult(op, "FORBIDDEN", "You do not have permission to modify this board.")
-				return nil
-			}
-			op.BoardPublicID = boardPublicID
 		}
 
 		// C. Execute
@@ -274,78 +288,98 @@ func (s *syncService) canAccessBoard(tx *gorm.DB, user *syncUser, boardPublicID 
 	return count > 0, err
 }
 
-// resolveBoardPublicID menentukan board pemilik operasi ini.
-func (s *syncService) resolveBoardPublicID(tx *gorm.DB, op models.SyncOperationDTO) string {
-	boardFromList := func(listPublicID string) string {
+// resolveBoardPublicID derives the authorizing board from stored rows only; the
+// client-supplied op.BoardPublicID is never trusted. entityMissing is true only
+// for UPDATE/DELETE whose target row is confirmed absent; any other lookup
+// failure leaves the board unresolved so the caller rejects the operation.
+func (s *syncService) resolveBoardPublicID(tx *gorm.DB, op models.SyncOperationDTO) (boardPublicID string, entityMissing bool) {
+	boardOf := func(q *gorm.DB) (string, error) {
 		var row struct {
 			BoardPublicID string `gorm:"column:board_public_id"`
 		}
-		if err := tx.Table("lists").Select("board_public_id").
-			Where("public_id = ?", listPublicID).Take(&row).Error; err == nil {
-			return row.BoardPublicID
-		}
-		return ""
+		err := q.Take(&row).Error
+		return row.BoardPublicID, err
 	}
-	boardFromCard := func(cardPublicID string) string {
-		var row struct {
-			BoardPublicID string `gorm:"column:board_public_id"`
-		}
-		if err := tx.Table("cards").
+	fromList := func(id string) (string, error) {
+		return boardOf(tx.Table("lists").Select("board_public_id").Where("public_id = ?", id))
+	}
+	fromCard := func(id string) (string, error) {
+		return boardOf(tx.Table("cards").
 			Joins("JOIN lists ON lists.internal_id = cards.list_internal_id").
 			Select("lists.board_public_id AS board_public_id").
-			Where("cards.public_id = ?", cardPublicID).Take(&row).Error; err == nil {
-			return row.BoardPublicID
+			Where("cards.public_id = ?", id))
+	}
+	fromComment := func(id string) (string, error) {
+		return boardOf(tx.Table("comments").
+			Joins("JOIN cards ON cards.internal_id = comments.card_internal_id").
+			Joins("JOIN lists ON lists.internal_id = cards.list_internal_id").
+			Select("lists.board_public_id AS board_public_id").
+			Where("comments.public_id = ?", id))
+	}
+
+	entityID, parentID := "", ""
+	if op.EntityPublicID != nil {
+		entityID = *op.EntityPublicID
+	}
+	if op.ParentPublicID != nil {
+		parentID = *op.ParentPublicID
+	}
+	create := op.OperationType == models.OpCreate
+
+	// existing resolves the board of an UPDATE/DELETE target by its own id.
+	existing := func(lookup func(string) (string, error)) (string, bool) {
+		if entityID == "" {
+			return "", false
 		}
-		return ""
+		board, err := lookup(entityID)
+		switch {
+		case err == nil:
+			return board, false
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			return "", true
+		default:
+			return "", false
+		}
 	}
 
 	switch op.EntityType {
 	case models.EntityBoard:
-		if op.EntityPublicID != nil && *op.EntityPublicID != "" {
-			return *op.EntityPublicID
-		}
-		return op.BoardPublicID
+		return existing(func(id string) (string, error) {
+			return boardOf(tx.Table("boards").Select("public_id AS board_public_id").Where("public_id = ?", id))
+		})
 	case models.EntityList:
-		if op.ParentPublicID != nil && *op.ParentPublicID != "" {
-			return *op.ParentPublicID
+		if create {
+			if parentID == "" {
+				return "", false
+			}
+			board, err := boardOf(tx.Table("boards").Select("public_id AS board_public_id").
+				Where("public_id = ? AND deleted_at IS NULL", parentID))
+			if err != nil {
+				return "", false
+			}
+			return board, false
 		}
-		if op.BoardPublicID != "" {
-			return op.BoardPublicID
-		}
-		if op.EntityPublicID != nil && *op.EntityPublicID != "" {
-			return boardFromList(*op.EntityPublicID)
-		}
+		return existing(fromList)
 	case models.EntityCard:
-		if op.BoardPublicID != "" {
-			return op.BoardPublicID
+		if create {
+			if parentID == "" {
+				return "", false
+			}
+			board, _ := fromList(parentID)
+			return board, false
 		}
-		if op.ParentPublicID != nil && *op.ParentPublicID != "" {
-			return boardFromList(*op.ParentPublicID)
-		}
-		if op.EntityPublicID != nil && *op.EntityPublicID != "" {
-			return boardFromCard(*op.EntityPublicID)
-		}
+		return existing(fromCard)
 	case models.EntityComment:
-		if op.BoardPublicID != "" {
-			return op.BoardPublicID
-		}
-		if op.ParentPublicID != nil && *op.ParentPublicID != "" {
-			return boardFromCard(*op.ParentPublicID)
-		}
-		if op.EntityPublicID != nil && *op.EntityPublicID != "" {
-			var row struct {
-				BoardPublicID string `gorm:"column:board_public_id"`
+		if create {
+			if parentID == "" {
+				return "", false
 			}
-			if err := tx.Table("comments").
-				Joins("JOIN cards ON cards.internal_id = comments.card_internal_id").
-				Joins("JOIN lists ON lists.internal_id = cards.list_internal_id").
-				Select("lists.board_public_id AS board_public_id").
-				Where("comments.public_id = ?", *op.EntityPublicID).Take(&row).Error; err == nil {
-				return row.BoardPublicID
-			}
+			board, _ := fromCard(parentID)
+			return board, false
 		}
+		return existing(fromComment)
 	}
-	return ""
+	return "", false
 }
 
 func syncTableForEntity(t models.EntityType) (string, error) {
@@ -453,6 +487,7 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 	record["created_at"] = now
 	record["updated_at"] = now
 
+	var parentInternalID int64
 	switch op.EntityType {
 	case models.EntityBoard:
 		record["owner_internal_id"] = user.InternalID
@@ -465,10 +500,11 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 			InternalID int64 `gorm:"column:internal_id"`
 		}
 		if err := tx.Table("boards").Select("internal_id").
-			Where("public_id = ?", *op.ParentPublicID).Take(&board).Error; err != nil {
+			Where("public_id = ? AND deleted_at IS NULL", *op.ParentPublicID).Take(&board).Error; err != nil {
 			return syncErrorResult(op, "PARENT_NOT_FOUND", "Board induk tidak ditemukan.")
 		}
 		record["board_internal_id"] = board.InternalID
+		parentInternalID = board.InternalID
 		record["board_public_id"] = *op.ParentPublicID
 	case models.EntityCard:
 		if op.ParentPublicID == nil || *op.ParentPublicID == "" {
@@ -478,10 +514,11 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 			InternalID int64 `gorm:"column:internal_id"`
 		}
 		if err := tx.Table("lists").Select("internal_id").
-			Where("public_id = ?", *op.ParentPublicID).Take(&list).Error; err != nil {
+			Where("public_id = ? AND deleted_at IS NULL", *op.ParentPublicID).Take(&list).Error; err != nil {
 			return syncErrorResult(op, "PARENT_NOT_FOUND", "List induk tidak ditemukan.")
 		}
 		record["list_internal_id"] = list.InternalID
+		parentInternalID = list.InternalID
 	case models.EntityComment:
 		if op.ParentPublicID == nil || *op.ParentPublicID == "" {
 			return syncErrorResult(op, "MISSING_PARENT", "Comment harus memiliki card induk.")
@@ -490,15 +527,32 @@ func (s *syncService) handleCreate(tx *gorm.DB, user *syncUser, op models.SyncOp
 			InternalID int64 `gorm:"column:internal_id"`
 		}
 		if err := tx.Table("cards").Select("internal_id").
-			Where("public_id = ?", *op.ParentPublicID).Take(&card).Error; err != nil {
+			Where("public_id = ? AND deleted_at IS NULL", *op.ParentPublicID).Take(&card).Error; err != nil {
 			return syncErrorResult(op, "PARENT_NOT_FOUND", "Card induk tidak ditemukan.")
 		}
 		record["card_internal_id"] = card.InternalID
 		record["user_internal_id"] = user.InternalID
+		if strings.TrimSpace(stringVal(op.Payload["message"])) == "" {
+			return syncErrorResult(op, "VALIDATION_FAILED", "Comment message must not be empty.")
+		}
 	}
 
 	if err := tx.Table(table).Create(&record).Error; err != nil {
 		return syncErrorResult(op, "CREATE_FAILED", err.Error())
+	}
+
+	// Append to the ordering row so the new list/card shows up in REST listings.
+	var posErr error
+	switch op.EntityType {
+	case models.EntityList:
+		posErr = tx.Exec("INSERT INTO list_positions (board_internal_id, list_order) VALUES (?, ARRAY[?::uuid]) ON CONFLICT (board_internal_id) DO UPDATE SET list_order = array_append(list_positions.list_order, ?::uuid)",
+			parentInternalID, newPublicID, newPublicID).Error
+	case models.EntityCard:
+		posErr = tx.Exec("INSERT INTO card_positions (list_internal_id, card_order) VALUES (?, ARRAY[?::uuid]) ON CONFLICT (list_internal_id) DO UPDATE SET card_order = array_append(card_positions.card_order, ?::uuid)",
+			parentInternalID, newPublicID, newPublicID).Error
+	}
+	if posErr != nil {
+		return syncErrorResult(op, "CREATE_FAILED", posErr.Error())
 	}
 
 	return models.SyncOperationResult{
@@ -538,6 +592,16 @@ func (s *syncService) handleUpdate(tx *gorm.DB, user *syncUser, op models.SyncOp
 	}
 	serverRow = normalizeSyncRow(serverRow)
 
+	// Checked before the deleted_at branch so another user's server_record is never returned.
+	if op.EntityType == models.EntityComment {
+		if toInt64Val(serverRow["user_internal_id"]) != user.InternalID {
+			return syncErrorResult(op, "FORBIDDEN", "You can only modify your own comments.")
+		}
+		if msg, ok := op.Payload["message"]; ok && strings.TrimSpace(stringVal(msg)) == "" {
+			return syncErrorResult(op, "VALIDATION_FAILED", "Comment message must not be empty.")
+		}
+	}
+
 	if serverRow["deleted_at"] != nil {
 		return models.SyncOperationResult{
 			OperationID:    op.OperationID,
@@ -575,11 +639,15 @@ func (s *syncService) handleUpdate(tx *gorm.DB, user *syncUser, op models.SyncOp
 		}
 		if listPublicID != "" {
 			var list struct {
-				InternalID int64 `gorm:"column:internal_id"`
+				InternalID    int64  `gorm:"column:internal_id"`
+				BoardPublicID string `gorm:"column:board_public_id"`
 			}
-			if err := tx.Table("lists").Select("internal_id").
-				Where("public_id = ?", listPublicID).Take(&list).Error; err != nil {
+			if err := tx.Table("lists").Select("internal_id, board_public_id").
+				Where("public_id = ? AND deleted_at IS NULL", listPublicID).Take(&list).Error; err != nil {
 				return syncErrorResult(op, "PARENT_NOT_FOUND", "List tujuan tidak ditemukan.")
+			}
+			if list.BoardPublicID != op.BoardPublicID {
+				return syncErrorResult(op, "FORBIDDEN", "Target list belongs to another board.")
 			}
 			updates["list_internal_id"] = list.InternalID
 		}
@@ -690,6 +758,10 @@ func (s *syncService) handleDelete(tx *gorm.DB, user *syncUser, op models.SyncOp
 		return syncErrorResult(op, "READ_FAILED", err.Error())
 	}
 	serverRow = normalizeSyncRow(serverRow)
+
+	if op.EntityType == models.EntityComment && toInt64Val(serverRow["user_internal_id"]) != user.InternalID {
+		return syncErrorResult(op, "FORBIDDEN", "You can only modify your own comments.")
+	}
 
 	currentVersion := toInt64Val(serverRow["version"])
 	if serverRow["deleted_at"] == nil && op.BaseVersion > 0 && currentVersion > op.BaseVersion {

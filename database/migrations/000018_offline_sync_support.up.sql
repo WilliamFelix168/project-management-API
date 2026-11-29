@@ -95,22 +95,18 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS trg_boards_sync_bump ON boards;
 CREATE TRIGGER trg_boards_sync_bump
     BEFORE UPDATE ON boards
     FOR EACH ROW EXECUTE FUNCTION bump_sync_version();
 
-DROP TRIGGER IF EXISTS trg_lists_sync_bump ON lists;
 CREATE TRIGGER trg_lists_sync_bump
     BEFORE UPDATE ON lists
     FOR EACH ROW EXECUTE FUNCTION bump_sync_version();
 
-DROP TRIGGER IF EXISTS trg_cards_sync_bump ON cards;
 CREATE TRIGGER trg_cards_sync_bump
     BEFORE UPDATE ON cards
     FOR EACH ROW EXECUTE FUNCTION bump_sync_version();
 
-DROP TRIGGER IF EXISTS trg_comments_sync_bump ON comments;
 CREATE TRIGGER trg_comments_sync_bump
     BEFORE UPDATE ON comments
     FOR EACH ROW EXECUTE FUNCTION bump_sync_version();

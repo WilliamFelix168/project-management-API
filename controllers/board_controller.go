@@ -168,5 +168,8 @@ func (c *BoardController) GetBoardMembers(ctx *fiber.Ctx) error {
 	if err != nil {
 		return utils.NotFound(ctx, "Members tidak ditemukan untuk board ini", err.Error())
 	}
-	return utils.Success(ctx, "Members board berhasil diambil", boardMembers)
+
+	var resp []models.BoardMemberResponse
+	_ = copier.Copy(&resp, &boardMembers)
+	return utils.Success(ctx, "Members board berhasil diambil", resp)
 }
